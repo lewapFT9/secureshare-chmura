@@ -1,0 +1,14 @@
+# Skompilowane pliki i artefakty budowania
+target/
+.aws-sam/
+
+# Poufne pliki konfiguracyjne i tymczasowe zdarzenia testowe
+samconfig.toml
+event.json
+
+# Pliki środowisk IDE i systemu
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,192 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: SecureShare Serverless Backend (API Gateway, Spring Boot Lambda, S3 Quarantine Pipeline)
+
+Parameters:
+  DbUrl:
+    Type: String
+    Description: JDBC URL do bazy PostgreSQL (Amazon RDS)
+  DbUsername:
+    Type: String
+    NoEcho: true
+  DbPassword:
+    Type: String
+    NoEcho: true
+  JwtSecret:
+    Type: String
+    NoEcho: true
+    MinLength: 32
+  VirusTotalApiKey:
+    Type: String
+    NoEcho: true
+
+Globals:
+  Function:
+    Runtime: java21
+    Architectures:
+      - x86_64
+    Environment:
+      Variables:
+        SPRING_DATASOURCE_URL: !Ref DbUrl
+        SPRING_DATASOURCE_USERNAME: !Ref DbUsername
+        SPRING_DATASOURCE_PASSWORD: !Ref DbPassword
+        QUARANTINE_BUCKET_NAME: !Ref QuarantineBucket
+        CLEAN_BUCKET_NAME: !Ref CleanBucket
+
+Resources:
+  # 1. Kosz kwarantanny (tu trafiają surowe pliki przez Pre-signed URL)
+  QuarantineBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "secureshare-quarantine-${AWS::AccountId}"
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: AutoDeleteAbandonedQuarantineFiles
+            Status: Enabled
+            ExpirationInDays: 1
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders: ["*"]
+            AllowedMethods: ["PUT", "POST"]
+            AllowedOrigins: ["*"]
+            MaxAge: 3000
+
+  # 2. Kosz docelowy (tylko przeskanowane pliki z wymuszonym szyfrowaniem SSE-S3 AES-256)
+  CleanBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "secureshare-clean-${AWS::AccountId}"
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders: ["*"]
+            AllowedMethods: ["GET"]
+            AllowedOrigins: ["*"]
+            MaxAge: 3000
+
+  # 3. Polityka bezpieczeństwa blokująca zapis niezaszyfrowanych obiektów do CleanBucket
+  CleanBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref CleanBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyUnencryptedObjectUploads
+            Effect: Deny
+            Principal: "*"
+            Action: s3:PutObject
+            Resource: !Sub "${CleanBucket.Arn}/*"
+            Condition:
+              StringNotEquals:
+                s3:x-amz-server-side-encryption: "AES256"
+
+  # 4. Brama HTTP API Gateway
+  SecureshareHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins:
+          - "*"
+        AllowHeaders:
+          - "Authorization"
+          - "Content-Type"
+        AllowMethods:
+          - "GET"
+          - "POST"
+          - "PUT"
+          - "DELETE"
+          - "OPTIONS"
+
+  # 5. Główna funkcja API (Spring Boot 3.4 + SnapStart)
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: secureshare-api-lambda
+      CodeUri: api-lambda
+      Handler: com.secureshare.api.StreamLambdaHandler::handleRequest
+      MemorySize: 1024
+      Timeout: 30
+      AutoPublishAlias: live
+      SnapStart:
+        ApplyOn: PublishedVersions
+      Environment:
+        Variables:
+          JWT_SECRET: !Ref JwtSecret
+      Policies:
+        - S3WritePolicy:
+            BucketName: !Ref QuarantineBucket
+        - S3ReadPolicy:
+            BucketName: !Ref CleanBucket
+        - Statement:
+            - Effect: Allow
+              Action:
+                - s3:DeleteObject
+              Resource:
+                - !Sub "${QuarantineBucket.Arn}/*"
+                - !Sub "${CleanBucket.Arn}/*"
+      Events:
+        ProxyApiEvent:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref SecureshareHttpApi
+            Path: /{proxy+}
+            Method: ANY
+
+  # 6. Asynchroniczny skaner (VirusTotal + przeniesienie do CleanBucket z SSE-S3)
+  ScannerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: secureshare-scanner-lambda
+      CodeUri: scanner-lambda
+      Handler: com.secureshare.scanner.QuarantineScannerHandler::handleRequest
+      MemorySize: 512
+      Timeout: 60
+      Environment:
+        Variables:
+          VIRUSTOTAL_API_KEY: !Ref VirusTotalApiKey
+      Policies:
+        - S3ReadPolicy:
+            BucketName: !Ref QuarantineBucket
+        - S3WritePolicy:
+            BucketName: !Ref CleanBucket
+        - Statement:
+            - Effect: Allow
+              Action:
+                - s3:DeleteObject
+              Resource:
+                - !Sub "${QuarantineBucket.Arn}/*"
+      Events:
+        FileUploadedToQuarantine:
+          Type: S3
+          Properties:
+            Bucket: !Ref QuarantineBucket
+            Events: s3:ObjectCreated:*
+
+Outputs:
+  ApiEndpointUrl:
+    Description: "Adres URL bramki API Gateway"
+    Value: !Sub "https://${SecureshareHttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+  QuarantineBucketName:
+    Description: "Nazwa kosza kwarantanny S3"
+    Value: !Ref QuarantineBucket
+  CleanBucketName:
+    Description: "Nazwa docelowego kosza S3"
+    Value: !Ref CleanBucket

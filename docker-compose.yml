@@ -1,0 +1,36 @@
+version: '3.8'
+
+services:
+  postgres-db:
+    image: postgres:15-alpine
+    container_name: secureshare-postgres
+    restart: always
+    environment:
+      POSTGRES_USER: secure_admin
+      POSTGRES_PASSWORD: SecurePassword123!
+      POSTGRES_DB: secureshare_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - secureshare-network
+
+  jaeger-audit:
+    image: jaegertracing/all-in-one:latest
+    container_name: secureshare-jaeger
+    restart: always
+    environment:
+      - COLLECTOR_OTLP_ENABLED=true
+    ports:
+      - "16686:16686"
+      - "4318:4318"
+    networks:
+      - secureshare-network
+
+volumes:
+  postgres_data:
+
+networks:
+  secureshare-network:
+    driver: bridge
