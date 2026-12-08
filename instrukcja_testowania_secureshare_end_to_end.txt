@@ -1,0 +1,279 @@
+================================================================================
+SECURESHARE SERVERLESS - INSTRUKCJA URUCHOMIENIA I TESTOWANIA END-TO-END
+================================================================================
+
+--------------------------------------------------------------------------------
+CZĘŚĆ I: PRZYGOTOWANIE I URUCHOMIENIE PROJEKTU PO SKLONOWANIU Z GITHUBA
+--------------------------------------------------------------------------------
+
+1. Wymagane oprogramowanie na komputerze:
+   - Java JDK 21
+   - Apache Maven (lub wbudowany w IntelliJ IDEA)
+   - Docker Desktop (musi być uruchomiony przed startem bazy i Lambdy)
+   - AWS CLI v2
+   - AWS SAM CLI
+
+2. Pobranie projektu z GitHuba i przejście do katalogu:
+   git clone https://github.com/TWOJ_LOGIN/TWOJE_REPOZYTORIUM.git
+   cd secureshare-serverless
+
+3. Konfiguracja dostępu do konta AWS w terminalu (aws configure):
+   Zaloguj się do konsoli AWS w przeglądarce -> IAM -> Users -> utwórz użytkownika
+   (np. secureshare-dev) z uprawnieniem AdministratorAccess -> Security credentials
+   -> Create access key (CLI). Następnie wpisz w terminalu:
+
+   aws configure
+
+   Podaj kolejno wymagane parametry:
+   - AWS Access Key ID:      [Twój klucz dostępu użytkownika IAM]
+   - AWS Secret Access Key:  [Twój tajny klucz dostępu użytkownika IAM]
+   - Default region name:    eu-north-1
+   - Default output format:  json
+
+   Sprawdź poprawność połączenia i odczytaj swój 12-cyfrowy numer konta ("Account"):
+   aws sts get-caller-identity
+
+4. Utworzenie dwóch prywatnych koszy S3 na Twoim koncie AWS (koszt 0,00 USD):
+   Nazwy koszy S3 muszą być unikalne globalnie, dlatego doklej swój 12-cyfrowy
+   numer konta z kroku 3 zamiast TWOJ_NUMER_KONTA:
+
+   aws s3 mb s3://secureshare-quarantine-local-TWOJ_NUMER_KONTA --region eu-north-1
+   aws s3 mb s3://secureshare-clean-local-TWOJ_NUMER_KONTA --region eu-north-1
+
+   Weryfikacja (powinny wyświetlić się oba kosze):
+   aws s3 ls
+
+5. Konfiguracja pliku env.json:
+   Otwórz plik env.json w głównym katalogu projektu i podmień nazwy koszy w obu
+   sekcjach (ApiFunction oraz ScannerFunction) na swoje utworzone w kroku 4:
+   - "QUARANTINE_BUCKET_NAME": "secureshare-quarantine-local-TWOJ_NUMER_KONTA"
+   - "CLEAN_BUCKET_NAME": "secureshare-clean-local-TWOJ_NUMER_KONTA"
+   (Opcjonalnie wpisz również własny klucz w polu "VIRUSTOTAL_API_KEY").
+
+6. Kompilacja projektu Java (Maven) i budowanie paczek AWS SAM:
+   W głównym katalogu projektu uruchom kolejno:
+
+   mvn clean install -DskipTests
+   sam build
+
+   (Polecenie mvn clean install zapisuje główny pom.xml w lokalnym repozytorium
+   ~/.m2, co jest wymagane do poprawnego zbudowania modułu scanner-lambda).
+
+7. Uruchomienie bazy danych i lokalnego serwera API:
+   Upewnij się, że działa program Docker Desktop, a następnie w pierwszej karcie
+   terminala uruchom:
+
+   docker-compose up -d
+   sam local start-api --env-vars env.json --warm-containers EAGER
+
+   Gdy w terminalu pojawi się komunikat:
+   "Running on http://127.0.0.1:3000"
+   środowisko jest gotowe. Otwórz DRUGĄ kartę terminala i przejdź do Części II.
+
+
+--------------------------------------------------------------------------------
+CZĘŚĆ II: TESTOWANIE END-TO-END (REJESTRACJA, UPLOAD, SKANOWANIE, POBIERANIE)
+--------------------------------------------------------------------------------
+Wskazówka: Aby uniknąć błędów wynikających ze złamania linii przy kopiowaniu
+długich adresów URL i tokenów z wąskiego okna terminala, w poniższych przykładach
+zapisujemy zwracane wartości w zmiennych środowiskowych powłoki ($TOKEN,
+$UPLOAD_URL, $STORED_FILENAME, $FILE_ID, $DOWNLOAD_URL).
+
+
+--------------------------------------------------------------------------------
+KROK 1: Rejestracja nowego użytkownika
+--------------------------------------------------------------------------------
+Polecenie:
+curl -s -X POST "http://127.0.0.1:3000/api/auth/register" \
+  -H "Content-Type: application/json" \
+  -d '{"username":"tester","password":"Password123!"}'
+
+Co się dzieje pod spodem:
+- Żądanie HTTP POST trafia do lokalnego emulatora API Gateway, który przekazuje je
+  do funkcji ApiFunction (Spring Boot 3.4 uruchomiony przez AWS Lambda Java Runtime).
+- Kontroler AuthController odbiera dane JSON i przekazuje je do serwisu uwierzytelniania.
+- Hasło użytkownika ("Password123!") jest jednokierunkowo haszowane za pomocą algorytmu
+  BCrypt (nigdy nie jest zapisywane w bazie otwartym tekstem).
+- Hibernate (Spring Data JPA) łączy się przez host.docker.internal:5432 z bazą
+  PostgreSQL w Dockerze i zapisuje nowy rekord w tabeli użytkowników z domyślną
+  rolą USER.
+
+
+--------------------------------------------------------------------------------
+KROK 2: Logowanie i pobranie tokena JWT
+--------------------------------------------------------------------------------
+Polecenie:
+LOGIN_RESPONSE=$(curl -s -X POST "http://127.0.0.1:3000/api/auth/login" \
+  -H "Content-Type: application/json" \
+  -d '{"username":"tester","password":"Password123!"}')
+
+echo "$LOGIN_RESPONSE"
+
+Zapisanie samego tokena do zmiennej (wymaga skopiowania ciągu znaków z pola "token"):
+TOKEN="WKLEJ_TUTAJ_TOKEN_BEZ_CUDZYSLOWOW"
+
+Co się dzieje pod spodem:
+- Serwer weryfikuje poprawność hasła poprzez porównanie jego skrótu z zapisanym
+  w bazie hashem BCrypt.
+- Po udanej weryfikacji moduł bezpieczeństwa generuje podpisany kryptograficznie
+  token JWT (JSON Web Token) za pomocą sekretnego klucza zdefiniowanego w zmiennej
+  środowiskowej JWT_SECRET.
+- Token zawiera zakodowaną nazwę użytkownika (pole "sub"), jego rolę ("role":"USER")
+  oraz czas wygaśnięcia. Od tego momentu aplikacja działa bezstanowo (stateless) -
+  Lambda nie przechowuje sesji w pamięci RAM.
+
+
+--------------------------------------------------------------------------------
+KROK 3: Wygenerowanie linku Pre-signed URL do kosza kwarantanny
+--------------------------------------------------------------------------------
+Przygotujmy najpierw testowy plik lokalny, aby znać jego dokładny rozmiar w bajtach:
+printf "Poufna zawartosc testowa" > dokument.txt
+FILE_SIZE=$(wc -c < dokument.txt | tr -d ' ')
+
+Wysłanie żądania o wygenerowanie linku do przesłania pliku:
+UPLOAD_INIT=$(curl -s -X POST "http://127.0.0.1:3000/api/files/upload-url" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d "{\"originalFilename\":\"dokument.txt\",\"contentType\":\"text/plain\",\"size\":$FILE_SIZE,\"accessLevel\":\"PUBLIC\",\"isPublic\":true}")
+
+echo "$UPLOAD_INIT"
+
+Zapisz zwrócone wartości do zmiennych:
+FILE_ID="WKLEJ_WARTOSC_fileId"
+STORED_FILENAME="WKLEJ_WARTOSC_storedFilename"
+UPLOAD_URL="WKLEJ_WARTOSC_uploadUrl"
+
+Co się dzieje pod spodem:
+- Filtr JwtAuthenticationFilter przechwytuje nagłówek "Authorization: Bearer ...",
+  weryfikuje podpis tokena JWT i umieszcza użytkownika w kontekście Spring Security.
+- Backend NIE przyjmuje samego pliku (omijamy limit 6 MB ładunku w AWS Lambda oraz
+  oszczędzamy pamięć i czas pracy funkcji).
+- Serwis S3StorageService generuje losową, unikalną nazwę obiektu (UUID + rozszerzenie)
+  oraz tworzy w bazie PostgreSQL metadane pliku ze statusem PENDING_UPLOAD.
+- Za pomocą AWS SDK (S3Presigner) generowany jest tymczasowy, kryptograficznie
+  podpisany link Pre-signed URL ważny przez 5 minut, uprawniający wyłącznie do
+  jednorazowego zapisu (PUT) do kosza kwarantanny (secureshare-quarantine-local-...).
+
+
+--------------------------------------------------------------------------------
+KROK 4: Bezpośredni upload pliku do kosza kwarantanny Amazon S3
+--------------------------------------------------------------------------------
+Polecenie:
+curl -i -X PUT "$UPLOAD_URL" \
+  -H "Content-Type: text/plain" \
+  --data-binary "@dokument.txt"
+
+Weryfikacja w chmurze S3 (podstaw swój numer konta):
+aws s3 ls s3://secureshare-quarantine-local-TWOJ_NUMER_KONTA
+
+Co się dzieje pod spodem:
+- Klient (curl lub przeglądarka) wysyła binarny plik bezpośrednio na serwery Amazon S3,
+  z całkowitym pominięciem naszego serwera API.
+- Amazon S3 sprawdza podpis kryptograficzny w parametrach URL (X-Amz-Signature),
+  weryfikuje czy link nie wygasł oraz czy nagłówek Content-Type zgadza się z tym,
+  który zadeklarowano przy generowaniu linku.
+- Plik trafia do odizolowanego kosza kwarantanny. Na tym etapie żaden użytkownik
+  nie może go jeszcze pobrać, ponieważ plik nie przeszedł weryfikacji antywirusowej.
+
+
+--------------------------------------------------------------------------------
+KROK 5: Uruchomienie skanera antywirusowego i szyfrowania (ScannerFunction)
+--------------------------------------------------------------------------------
+Polecenia (symulacja zdarzenia S3 ObjectCreated — podstaw swój numer konta):
+sam local generate-event s3 put \
+  --bucket secureshare-quarantine-local-TWOJ_NUMER_KONTA \
+  --key "$STORED_FILENAME" > event.json
+
+sam local invoke ScannerFunction --env-vars env.json -e event.json
+
+Co się dzieje pod spodem:
+- W środowisku produkcyjnym AWS wrzucenie pliku do kwarantanny automatycznie wyzwala
+  asynchroniczną funkcję ScannerFunction (tutaj wywołujemy ją ręcznie za pomocą
+  wygenerowanego zdarzenia event.json).
+- Funkcja pobiera strumień bajtów z kosza kwarantanny i oblicza w pamięci jego
+  kryptograficzny skrót SHA-256.
+- Klient VirusTotalClient odpytuje REST API usługi VirusTotal v3 (przesyłając sam
+  hash pliku, bez ujawniania jego poufnej treści), sprawdzając raporty z ponad 70
+  silników antywirusowych.
+- Gdy plik jest czysty (malicious == 0):
+  1. Plik zostaje skopiowany do docelowego kosza CleanBucket z wymuszonym
+     szyfrowaniem po stronie serwera AWS (SSE-S3 algorytmem AES-256).
+  2. Oryginalny plik z kosza kwarantanny zostaje trwale usunięty (DeleteObject).
+  3. Klasa DatabaseStatusUpdater aktualizuje rekord w bazie PostgreSQL, zmieniając
+     status pliku z PENDING_UPLOAD na CLEAN.
+- (Gdyby wykryto zagrożenie, plik zostałby usunięty z kwarantanny, a jego status
+  w bazie zmieniłby się na INFECTED bez przenoszenia do kosza docelowego).
+
+
+--------------------------------------------------------------------------------
+KROK 6: Weryfikacja statusu pliku i wygenerowanie linku do pobrania
+--------------------------------------------------------------------------------
+Polecenie 1 (sprawdzenie listy plików użytkownika):
+curl -s -X GET "http://127.0.0.1:3000/api/files/my-files" \
+  -H "Authorization: Bearer $TOKEN"
+
+Polecenie 2 (wygenerowanie linku do pobrania konkretnego pliku):
+DOWNLOAD_INIT=$(curl -s -X GET "http://127.0.0.1:3000/api/files/$FILE_ID/download-url" \
+  -H "Authorization: Bearer $TOKEN")
+
+echo "$DOWNLOAD_INIT"
+
+Zapisanie linku pobierania do zmiennej:
+DOWNLOAD_URL="WKLEJ_WARTOSC_downloadUrl"
+
+Co się dzieje pod spodem:
+- Endpoint /api/files/my-files zwraca listę plików przypisanych do zalogowanego
+  użytkownika — w odpowiedzi widać już zaktualizowany status "CLEAN".
+- Przy wywołaniu /api/files/{fileId}/download-url kontroler sprawdza uprawnienia
+  (RBAC: czy plik jest publiczny, czy należy do żądającego użytkownika, lub czy
+  użytkownik ma rolę ADMIN) oraz upewnia się, że status pliku w bazie to CLEAN.
+- S3StorageService generuje podpisany link Pre-signed URL (operacja GetObject)
+  do kosza CleanBucket, ważny przez 5 minut, wymuszający oryginalną nazwę pliku
+  w nagłówku Content-Disposition (dzięki czemu przeglądarka zapisze go jako
+  "dokument.txt", a nie pod losowym identyfikatorem UUID).
+
+
+--------------------------------------------------------------------------------
+KROK 7: Pobranie odszyfrowanego pliku z kosza docelowego S3
+--------------------------------------------------------------------------------
+Polecenie:
+curl -s "$DOWNLOAD_URL" -o pobrany_dokument.txt
+cat pobrany_dokument.txt
+
+Co się dzieje pod spodem:
+- Klient pobiera plik bezpośrednio z prywatnego kosza CleanBucket w Amazon S3.
+- Kosz ten ma włączone blokowanie wszelkiego dostępu publicznego (BlockPublicAcls),
+  więc jedynym sposobem na odczyt danych jest posiadanie ważnego podpisu w URL.
+- W locie podczas odczytu usługa AWS S3 automatycznie odszyfrowuje obiekt
+  kluczem AES-256 (SSE-S3) i przesyła go bezpiecznym kanałem HTTPS do użytkownika.
+- Polecenie cat wyświetli "Poufna zawartosc testowa" — identyczną treść, jaką
+  wysłaliśmy w Kroku 3.
+
+
+--------------------------------------------------------------------------------
+CZĘŚĆ III: ZATRZYMANIE PROCESÓW I SPRZĄTANIE PO ZAKOŃCZENIU TESTÓW
+--------------------------------------------------------------------------------
+1. Zatrzymanie lokalnego serwera API (sam local start-api):
+   Przejdź do pierwszej karty terminala (gdzie nasłuchuje port 3000) i naciśnij:
+   Ctrl + C  (w Git Bash na Windows czasem wymagane dwukrotnie).
+
+2. Zatrzymanie kontenerów PostgreSQL i Jaeger (docker-compose):
+   docker-compose down
+   (Zachowuje wolumen z danymi bazy na kolejne testy. Aby usunąć również dane
+   z bazy i zacząć od zera, użyj: docker-compose down -v).
+
+3. Zatrzymanie ewentualnych "ciepłych" kontenerów Lambdy w tle:
+   Sprawdź, czy działają jakieś kontenery:
+   docker ps
+
+   Jeśli lista nie jest pusta, zatrzymaj wszystkie pozostałe kontenery:
+   docker stop $(docker ps -q)
+
+4. Zwolnienie pamięci RAM (opcjonalnie):
+   Zamknij aplikację Docker Desktop z zasobnika systemowego Windows
+   (prawy przycisk na ikonę wieloryba -> Quit Docker Desktop).
+
+Uwaga dotycząca chmury AWS: Kosze S3 (secureshare-quarantine-local-... oraz
+secureshare-clean-local-...) nie są uruchomionymi procesami i przy pojedynczych
+plikach testowych kosztują 0,00 USD — możesz je zostawić do kolejnych testów.
+================================================================================
